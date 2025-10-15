@@ -1,0 +1,176 @@
+---
+- name: Ensure prometheus group exists
+  group:
+    name: "{{ prometheus_group }}"
+    state: present
+
+- name: Ensure prometheus user exists
+  user:
+    name: "{{ prometheus_user }}"
+    group: "{{ prometheus_group }}"
+    system: yes
+    create_home: no
+    shell: /sbin/nologin
+
+- name: Create install, config and data directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ prometheus_user }}"
+    group: "{{ prometheus_group }}"
+    mode: "0755"
+  loop:
+    - "{{ prometheus_install_dir }}"
+    - "{{ prometheus_config_dir }}"
+    - "{{ prometheus_data_dir }}"
+
+- name: Get latest Prometheus release info from GitHub
+  uri:
+    url: "https://api.github.com/repos/prometheus/prometheus/releases/latest"
+    return_content: yes
+    status_code: 200
+    headers:
+      Accept: "application/vnd.github.v3+json"
+  register: prometheus_release
+  changed_when: false
+  failed_when: prometheus_release.status != 200
+
+- name: Set prometheus_version from GitHub latest release (strip leading v)
+  set_fact:
+    prometheus_version: "{{ prometheus_release.json.tag_name | regex_replace('^v','') }}"
+  when: prometheus_release.json.tag_name is defined
+
+- name: Get latest Prometheus release info from GitHub
+  uri:
+    url: "https://api.github.com/repos/prometheus/prometheus/releases/latest"
+    return_content: yes
+    status_code: 200
+    headers:
+      Accept: "application/vnd.github.v3+json"
+  register: prometheus_release
+  changed_when: false
+  failed_when: prometheus_release.status != 200
+
+- name: Find linux-amd64 asset download URL
+  set_fact:
+    prometheus_download_url: >-
+      {{ (prometheus_release.json.assets
+          | selectattr('name','search','linux-amd64.tar.gz')
+          | map(attribute='browser_download_url')
+          | list)[0] | default('') }}
+    prometheus_version: "{{ prometheus_release.json.tag_name | regex_replace('^v','') }}"
+  failed_when: prometheus_download_url == ''
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+
+- name: Debug selected Prometheus download URL
+  debug:
+    msg:
+      - "Selected Prometheus version: {{ prometheus_version }}"
+      - "Download URL: {{ prometheus_download_url }}"
+
+- name: Download Prometheus tarball (from the asset URL)
+  get_url:
+    url: "{{ prometheus_download_url }}"
+    dest: "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+    mode: '0644'
+  register: download_prometheus
+
+- name: Extract Prometheus archive to /tmp
+  unarchive:
+    src: "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+    dest: /tmp
+    remote_src: yes
+  when: download_prometheus is succeeded
+
+- name: Copy prometheus binaries to /usr/local/bin
+  copy:
+    remote_src: yes
+    src: "/tmp/prometheus-{{ prometheus_version }}.linux-amd64/prometheus"
+    dest: /usr/local/bin/prometheus
+    mode: "0755"
+  when: download_prometheus is succeeded
+
+- name: Copy promtool to /usr/local/bin
+  copy:
+    remote_src: yes
+    src: "/tmp/prometheus-{{ prometheus_version }}.linux-amd64/promtool"
+    dest: /usr/local/bin/promtool
+    mode: "0755"
+  when: download_prometheus is succeeded
+
+#HERE
+- name: Set extracted prometheus directory path
+  set_fact:
+    prometheus_extracted_dir: "/tmp/prometheus-{{ prometheus_version }}.linux-amd64"
+
+- name: Stat consoles and console_libraries in the extracted archive
+  stat:
+    path: "{{ prometheus_extracted_dir }}/{{ item }}"
+  register: prometheus_console_stats
+  loop:
+    - consoles
+    - console_libraries
+  when: download_prometheus is succeeded
+
+- name: Copy consoles and console_libraries if present
+  copy:
+    remote_src: yes
+    src: "{{ prometheus_extracted_dir }}/{{ item.item }}"
+    dest: "{{ prometheus_config_dir }}/{{ item.item }}"
+    owner: "{{ prometheus_user }}"
+    group: "{{ prometheus_group }}"
+    mode: "0755"
+  loop: "{{ prometheus_console_stats.results }}"
+  when:
+    - download_prometheus is succeeded
+    - item.stat.exists
+
+- name: Debug if consoles/console_libraries were missing
+  debug:
+    msg: "Skipped copying {{ item.item }} because it was not present in the Prometheus tarball."
+  loop: "{{ prometheus_console_stats.results }}"
+  when:
+    - download_prometheus is succeeded
+    - not item.stat.exists
+
+#HERE
+- name: Copy prometheus.yml sample config
+  copy:
+    content: |
+      global:
+        scrape_interval: 15s
+
+      scrape_configs:
+        - job_name: 'prometheus'
+          static_configs:
+            - targets: ['localhost:{{ (prometheus_port | default(9090)) }}']
+    dest: "{{ prometheus_config_dir | default('/etc/prometheus') }}/prometheus.yml"
+    owner: "{{ prometheus_user | default('prometheus') }}"
+    group: "{{ prometheus_group | default('prometheus') }}"
+    mode: "0644"
+
+#END OF ERROR
+- name: Ensure ownership of install dir
+  file:
+    path: "{{ prometheus_install_dir }}"
+    owner: "{{ prometheus_user }}"
+    group: "{{ prometheus_group }}"
+    recurse: yes
+
+- name: Create systemd service file
+  template:
+    src: "prometheus.service.j2"
+    dest: /etc/systemd/system/prometheus.service
+    mode: "0644"
+  notify: reload systemd
+
+- name: Reload systemd (no-op if not changed)
+  systemd:
+    daemon_reload: yes
+
+- name: Enable and start prometheus service
+  service:
+    name: prometheus
+    state: started
+    enabled: yes

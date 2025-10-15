@@ -1,0 +1,25 @@
+---
+- hosts: all
+  become: true
+  gather_facts: yes
+
+  pre_tasks:
+    - name: install updates (CentOS)
+      tags: always
+      dnf:
+        update_only: yes
+        update_cache: yes
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: install updates (Ubuntu)
+      tags: always
+      apt:
+        upgrade: dist
+        update_cache: yes
+      when: ansible_facts['os_family'] == "Debian"
+
+- hosts: prometheus_servers
+  become: true
+  roles:
+    - prometheus
+
